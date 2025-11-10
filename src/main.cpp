@@ -224,7 +224,7 @@ int main(int argc, char *argv[])
             if (flag == "-p") {
                 std::string hash = argv[3];
                 std::string content = git_cat_file(hash);
-                std::cout<<content<<std::endl;
+                std::cout<<content;
             } else {
                 std::cerr<<"unknown params"<<std::endl;
             }
