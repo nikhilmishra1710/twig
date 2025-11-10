@@ -43,11 +43,6 @@ std::string git_hash_object_write(const std::string& filepath) {
     // Hash header
     EVP_DigestUpdate(mdctx, header.data(), header.size());
 
-    // Create .git/objects/<dir>/<filename>
-    unsigned char dummy_hash[EVP_MAX_MD_SIZE];
-    unsigned int dummy_len;
-    EVP_DigestFinal_ex(mdctx, dummy_hash, &dummy_len); // for temp init
-
     // We'll fill real hash later
     // For now, use a temporary path (we’ll rename once we have hash)
     std::filesystem::create_directories(".git/objects/tmp");
