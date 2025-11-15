@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <exception>
 #include <iostream>
 #include <filesystem>
@@ -162,6 +165,294 @@ std::string git_cat_file(const std::string& hash) {
     return content;
 }
 
+std::array<unsigned char, 20> hex_to_raw20(const std::string& hex) {
+    std::array<unsigned char, 20> out{};
+    for (int i = 0; i < 20; i++) {
+        unsigned int byte;
+        sscanf(hex.substr(i * 2, 2).c_str(), "%02x", &byte);
+        out[i] = static_cast<unsigned char>(byte);
+    }
+    return out;
+}
+
+struct TreeEntry {
+    std::string mode;       // e.g., "100644"
+    std::string name;       // e.g., "main.cpp"
+    std::array<unsigned char,20> sha; // raw 20-byte
+};
+std::string git_write_tree(const std::string& directory);
+
+std::vector<TreeEntry> build_tree_entries(const std::string& path) {
+    std::vector<TreeEntry> entries;
+
+    for (auto& entry : std::filesystem::directory_iterator(path)) {
+        if (entry.path().filename() == ".git") continue;
+
+        if (entry.is_directory()) {
+            // Recursively write nested tree
+            std::string subtree_hash = git_write_tree(entry.path().string());
+            TreeEntry te;
+            te.mode = "40000";
+            te.name = entry.path().filename().string();
+            te.sha = hex_to_raw20(subtree_hash);
+            entries.push_back(te);
+        } 
+        else if (entry.is_regular_file()) {
+            std::string blob_hash = git_hash_object_write(entry.path().string());
+            TreeEntry te;
+            te.mode = "100644";
+            te.name = entry.path().filename().string();
+            te.sha = hex_to_raw20(blob_hash);
+            entries.push_back(te);
+        }
+    }
+
+    // Git requires lexicographic sort
+    std::sort(entries.begin(), entries.end(),
+              [](auto& a, auto& b) { return a.name < b.name; });
+
+    return entries;
+}
+
+
+std::string git_write_tree(const std::string& directory = ".") {
+    const size_t CHUNK = 16384;
+
+    // 1. Collect tree entries
+    auto entries = build_tree_entries(directory);
+
+    // Compute total payload size
+    size_t body_size = 0;
+    for (auto& e : entries) {
+        body_size += e.mode.size() + 1;            // mode + space
+        body_size += e.name.size() + 1;            // name + null
+        body_size += 20;                           // raw sha
+    }
+
+    // ----- 2. SHA1 setup -----
+    EVP_MD_CTX* mdctx = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(mdctx, EVP_sha1(), nullptr);
+
+    // ----- 3. Zlib setup -----
+    z_stream strm{};
+    if (deflateInit(&strm, Z_BEST_COMPRESSION) != Z_OK)
+        throw std::runtime_error("deflateInit failed");
+
+    // Create temp output
+    std::filesystem::create_directories(".git/objects/tmp");
+    std::ofstream out(".git/objects/tmp/tree_tmp", std::ios::binary);
+
+    // ----- 4. Write header -----
+    std::string header = "tree " + std::to_string(body_size) + '\0';
+
+    EVP_DigestUpdate(mdctx, header.data(), header.size());
+
+    // zlib header
+    {
+        std::vector<unsigned char> buf(CHUNK);
+        strm.next_in = (Bytef*)header.data();
+        strm.avail_in = header.size();
+
+        do {
+            strm.avail_out = CHUNK;
+            strm.next_out = buf.data();
+            deflate(&strm, Z_NO_FLUSH);
+            size_t have = CHUNK - strm.avail_out;
+            out.write((char*)buf.data(), have);
+        } while (strm.avail_out == 0);
+    }
+
+    // ----- 5. Write each entry progressively -----
+    std::vector<unsigned char> buf(CHUNK);
+
+    for (auto& e : entries) {
+        // mode + space
+        std::string m = e.mode + " ";
+        EVP_DigestUpdate(mdctx, m.data(), m.size());
+        strm.next_in = (Bytef*)m.data();
+        strm.avail_in = m.size();
+        do {
+            strm.avail_out = CHUNK;
+            strm.next_out = buf.data();
+            deflate(&strm, Z_NO_FLUSH);
+            size_t have = CHUNK - strm.avail_out;
+            out.write((char*)buf.data(), have);
+        } while (strm.avail_out == 0);
+
+        // name + null
+        std::string nm = e.name;
+        EVP_DigestUpdate(mdctx, nm.data(), nm.size());
+        strm.next_in = (Bytef*)nm.data();
+        strm.avail_in = nm.size();
+        do {
+            strm.avail_out = CHUNK;
+            strm.next_out = buf.data();
+            deflate(&strm, Z_NO_FLUSH);
+            size_t have = CHUNK - strm.avail_out;
+            out.write((char*)buf.data(), have);
+        } while (strm.avail_out == 0);
+
+        // null byte
+        char zero = '\0';
+        EVP_DigestUpdate(mdctx, &zero, 1);
+        strm.next_in = (Bytef*)&zero;
+        strm.avail_in = 1;
+        do {
+            strm.avail_out = CHUNK;
+            strm.next_out = buf.data();
+            deflate(&strm, Z_NO_FLUSH);
+            size_t have = CHUNK - strm.avail_out;
+            out.write((char*)buf.data(), have);
+        } while (strm.avail_out == 0);
+
+        // SHA raw (20 bytes)
+        EVP_DigestUpdate(mdctx, e.sha.data(), 20);
+        strm.next_in = (Bytef*)e.sha.data();
+        strm.avail_in = 20;
+        do {
+            strm.avail_out = CHUNK;
+            strm.next_out = buf.data();
+            deflate(&strm, Z_NO_FLUSH);
+            size_t have = CHUNK - strm.avail_out;
+            out.write((char*)buf.data(), have);
+        } while (strm.avail_out == 0);
+    }
+
+    // ---- FINISH compression ----
+    int flush = Z_FINISH;
+    do {
+        strm.avail_out = CHUNK;
+        strm.next_out = buf.data();
+        deflate(&strm, flush);
+        size_t have = CHUNK - strm.avail_out;
+        out.write((char*)buf.data(), have);
+    } while (strm.avail_out == 0);
+
+    deflateEnd(&strm);
+    out.close();
+
+    // ----- 6. Finalize SHA1 -----
+    unsigned char hash_bytes[20];
+    unsigned int hash_len;
+    EVP_DigestFinal_ex(mdctx, hash_bytes, &hash_len);
+    EVP_MD_CTX_free(mdctx);
+
+    // to hex
+    std::string hash;
+    char tmp[3];
+    for (int i = 0; i < 20; i++) {
+        sprintf(tmp, "%02x", hash_bytes[i]);
+        hash += tmp;
+    }
+
+    // ----- 7. Move to .git/objects/<xx>/<rest> -----
+    std::string dir = hash.substr(0, 2);
+    std::string file = hash.substr(2);
+
+    std::filesystem::create_directories(".git/objects/" + dir);
+    std::filesystem::rename(".git/objects/tmp/tree_tmp",
+                            ".git/objects/" + dir + "/" + file);
+
+    return hash;
+}
+
+
+void git_ls_tree(const std::string& hash, const bool name_only) {
+    std::string dir = hash.substr(0, 2);
+    std::string filename = hash.substr(2);
+    std::filesystem::path object_path = std::filesystem::path(".git") / "objects" / dir / filename;
+
+    if (!std::filesystem::exists(object_path)) {
+        throw std::runtime_error("object not found: " + hash);
+    }
+
+    std::ifstream file(object_path, std::ios::binary);
+    if (!file) throw std::runtime_error("cannot open object file");
+
+    std::vector<unsigned char> compressed((std::istreambuf_iterator<char>(file)),
+                                          std::istreambuf_iterator<char>());
+    file.close();
+
+    z_stream strm{};
+    strm.next_in = compressed.data();
+    strm.avail_in = compressed.size();
+
+    if (inflateInit(&strm) != Z_OK)
+        throw std::runtime_error("inflateInit failed");
+
+    std::vector<unsigned char> outbuf(32768);
+    std::string decompressed;
+
+    int ret;
+    do {
+        strm.next_out = outbuf.data();
+        strm.avail_out = outbuf.size();
+        ret = inflate(&strm, Z_NO_FLUSH);
+
+        if (ret == Z_STREAM_ERROR || ret == Z_DATA_ERROR || ret == Z_MEM_ERROR)
+            throw std::runtime_error("inflate error");
+
+        size_t have = outbuf.size() - strm.avail_out;
+        decompressed.append(reinterpret_cast<char*>(outbuf.data()), have);
+    } while (ret != Z_STREAM_END);
+
+    inflateEnd(&strm);
+
+    // Find the header separator '\0'
+    size_t header_end = decompressed.find('\0');
+    if (header_end == std::string::npos)
+        throw std::runtime_error("invalid blob format");
+
+    // Extract content (after null byte)
+    std::string content = decompressed.substr(header_end + 1);
+
+    size_t i = 0;
+    while (i < content.size()) {
+        // ---- 1. Parse mode (ASCII until space)
+        std::string mode;
+        while (i < content.size() && content[i] != ' ') {
+            mode.push_back(content[i]);
+            i++;
+        }
+        if (i >= content.size()) break;
+        i++; // skip ' '
+
+        // ---- 2. Parse name (ASCII until null byte)
+        std::string name;
+        while (i < content.size() && content[i] != '\0') {
+            name.push_back(content[i]);
+            i++;
+        }
+        if (i >= content.size()) break;
+        i++; // skip null byte
+
+        // ---- 3. Parse 20-byte SHA
+        if (i + 20 > content.size()) 
+            throw std::runtime_error("invalid tree entry (sha truncated)");
+
+        unsigned char sha_raw[20];
+        std::memcpy(sha_raw, &content[i], 20);
+        i += 20;
+
+        // Convert SHA to hex for printing
+        std::string sha_hex;
+        sha_hex.reserve(40);
+        const char* hex = "0123456789abcdef";
+        for (int b = 0; b < 20; b++) {
+            sha_hex.push_back(hex[(sha_raw[b] >> 4) & 0xF]);
+            sha_hex.push_back(hex[(sha_raw[b] & 0xF)]);
+        }
+
+        // ---- 4. Output
+        if (name_only) {
+            std::cout << name << "\n";
+        } else {
+            std::cout << mode << " " << sha_hex << " " << name << "\n";
+        }
+
+    }
+}
+
 int main(int argc, char *argv[])
 {
     // Flush after every std::cout / std::cerr
@@ -226,7 +517,19 @@ int main(int argc, char *argv[])
         }catch(std::exception &e) {
             std::cerr<<"Error in cat-file"<<std::endl;
         }
-    } else {
+    } else if (command == "ls-tree") {
+        bool name_only = false;
+        for(int i=2; i<argc; i++) {
+            if (std::string(argv[i]) == "--name-only") {
+                name_only = true;
+            }
+        }
+        std::string hash = argv[argc-1];
+        git_ls_tree(hash, name_only);
+    } else if (command == "write-tree") {
+        git_write_tree();
+    }
+    else {
         std::cerr << "Unknown command " << command << '\n';
         return EXIT_FAILURE;
     }
