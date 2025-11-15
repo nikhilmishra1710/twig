@@ -214,7 +214,6 @@ std::vector<TreeEntry> build_tree_entries(const std::string& path) {
     return entries;
 }
 
-
 std::string git_write_tree(const std::string& directory = ".") {
     const size_t CHUNK = 16384;
 
@@ -356,7 +355,6 @@ std::string git_write_tree(const std::string& directory = ".") {
     return hash;
 }
 
-
 void git_ls_tree(const std::string& hash, const bool name_only) {
     std::string dir = hash.substr(0, 2);
     std::string filename = hash.substr(2);
@@ -453,6 +451,139 @@ void git_ls_tree(const std::string& hash, const bool name_only) {
     }
 }
 
+std::string git_commit_tree(const std::string& tree_hash, const std::string& parent_hash, const std::string& msg) {
+    const size_t CHUNK = 16384;
+
+    // -------------------------
+    // 1. Build commit body in parts, measure body size
+    // -------------------------
+
+    std::string name = "User";
+    std::string email = "user@example.com";
+
+    time_t now = time(nullptr);
+    long tz = 19800;  // +0530
+    char tb[64];
+    sprintf(tb, "%ld %+05ld", now, tz / 36);
+    std::string timestamp(tb);
+
+    std::vector<std::string> lines;
+
+    lines.push_back("tree "   + tree_hash + "\n");
+
+    if (!parent_hash.empty())
+        lines.push_back("parent " + parent_hash + "\n");
+
+    lines.push_back("author "    + name + " <" + email + "> " + timestamp + "\n");
+    lines.push_back("committer " + name + " <" + email + "> " + timestamp + "\n");
+    lines.push_back("\n");
+    lines.push_back(msg + "\n");
+
+    size_t body_size = 0;
+    for (auto& s : lines)
+        body_size += s.size();
+
+    // -------------------------
+    // 2. Initialize SHA1 (for header + body)
+    // -------------------------
+    EVP_MD_CTX* mdctx = EVP_MD_CTX_new();
+    EVP_DigestInit_ex(mdctx, EVP_sha1(), nullptr);
+
+    // -------------------------
+    // 3. Initialize zlib (progressive)
+    // -------------------------
+    z_stream strm{};
+    if (deflateInit(&strm, Z_BEST_COMPRESSION) != Z_OK)
+        throw std::runtime_error("deflateInit failed");
+
+    std::filesystem::create_directories(".git/objects/tmp");
+    std::ofstream out(".git/objects/tmp/commit_tmp", std::ios::binary);
+
+    std::vector<unsigned char> buf(CHUNK);
+
+    // -------------------------
+    // 4. Write header progressively
+    // -------------------------
+
+    std::string header = "commit " + std::to_string(body_size) + '\0';
+
+    // SHA1 header
+    EVP_DigestUpdate(mdctx, header.data(), header.size());
+
+    // zlib header
+    strm.next_in = (Bytef*)header.data();
+    strm.avail_in = header.size();
+    do {
+        strm.avail_out = CHUNK;
+        strm.next_out = buf.data();
+        deflate(&strm, Z_NO_FLUSH);
+        size_t have = CHUNK - strm.avail_out;
+        out.write((char*)buf.data(), have);
+    } while (strm.avail_out == 0);
+
+    // -------------------------
+    // 5. Write body lines progressively
+    // -------------------------
+    for (auto& s : lines) {
+        EVP_DigestUpdate(mdctx, s.data(), s.size());
+
+        strm.next_in = (Bytef*)s.data();
+        strm.avail_in = s.size();
+
+        do {
+            strm.avail_out = CHUNK;
+            strm.next_out = buf.data();
+            deflate(&strm, Z_NO_FLUSH);
+            size_t have = CHUNK - strm.avail_out;
+            out.write((char*)buf.data(), have);
+        } while (strm.avail_out == 0);
+    }
+
+    // -------------------------
+    // 6. Finish zlib compression
+    // -------------------------
+    int flush = Z_FINISH;
+    do {
+        strm.avail_out = CHUNK;
+        strm.next_out = buf.data();
+        deflate(&strm, flush);
+        size_t have = CHUNK - strm.avail_out;
+        out.write((char*)buf.data(), have);
+    } while (strm.avail_out == 0);
+
+    deflateEnd(&strm);
+    out.close();
+
+    // -------------------------
+    // 7. Finalize SHA1
+    // -------------------------
+    unsigned char hash_raw[20];
+    unsigned int hash_len;
+
+    EVP_DigestFinal_ex(mdctx, hash_raw, &hash_len);
+    EVP_MD_CTX_free(mdctx);
+
+    // Convert SHA to hex
+    std::string hash;
+    char tmp[3];
+    for (int i = 0; i < 20; i++) {
+        sprintf(tmp, "%02x", hash_raw[i]);
+        hash += tmp;
+    }
+
+    // -------------------------
+    // 8. Move compressed object into final place
+    // -------------------------
+    std::string dir = hash.substr(0, 2);
+    std::string file = hash.substr(2);
+
+    std::filesystem::create_directories(".git/objects/" + dir);
+    std::filesystem::rename(".git/objects/tmp/commit_tmp",
+                            ".git/objects/" + dir + "/" + file);
+
+    return hash;
+}
+
 int main(int argc, char *argv[])
 {
     // Flush after every std::cout / std::cerr
@@ -528,6 +659,18 @@ int main(int argc, char *argv[])
         git_ls_tree(hash, name_only);
     } else if (command == "write-tree") {
         std::string hash = git_write_tree();
+        std::cout<<hash<<std::endl;
+    } else if (command == "commit-tree") {
+        std::string tree_hash = argv[2], parent_hash, msg;
+        for (int i=3; i<argc; i++) {
+            if (std::string(argv[i]) == "-p") {
+                parent_hash = std::string(argv[++i]);
+            } else if (std::string(argv[i]) == "-m") {
+                msg = std::string(argv[++i]);
+            }
+        }
+
+        std::string hash = git_commit_tree(tree_hash, parent_hash, msg);
         std::cout<<hash<<std::endl;
     }
     else {
