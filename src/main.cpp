@@ -527,7 +527,8 @@ int main(int argc, char *argv[])
         std::string hash = argv[argc-1];
         git_ls_tree(hash, name_only);
     } else if (command == "write-tree") {
-        git_write_tree();
+        std::string hash = git_write_tree();
+        std::cout<<hash<<std::endl;
     }
     else {
         std::cerr << "Unknown command " << command << '\n';
