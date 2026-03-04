@@ -13,7 +13,10 @@
 #include <vector>
 #include <zlib.h>
 #include <arpa/inet.h>      // for ntohl, htonl
-#include <openssl/sha.h>  
+#include <openssl/sha.h>
+#include <unordered_map>
+#include <sstream>
+#include <iomanip>
 
 std::string to_hex(const unsigned char* data, size_t len) {
     std::ostringstream ss;
@@ -914,6 +917,44 @@ static void checkout_tree(const std::string& gitDir,
     }
 }
 
+// Apply a git pack delta to a base object, returning the reconstructed data
+static std::string apply_delta(const std::string& base, const std::string& delta) {
+    size_t i = 0;
+
+    // Read source size (little-endian varint)
+    size_t src_size = 0, shift = 0;
+    do { src_size |= (size_t)((unsigned char)delta[i] & 0x7f) << shift; shift += 7; } while ((unsigned char)delta[i++] & 0x80);
+
+    // Read target size
+    size_t tgt_size = 0; shift = 0;
+    do { tgt_size |= (size_t)((unsigned char)delta[i] & 0x7f) << shift; shift += 7; } while ((unsigned char)delta[i++] & 0x80);
+
+    std::string result;
+    result.reserve(tgt_size);
+
+    while (i < delta.size()) {
+        unsigned char cmd = (unsigned char)delta[i++];
+        if (cmd & 0x80) {
+            // Copy from base
+            size_t offset = 0, sz = 0;
+            if (cmd & 0x01) offset |= (unsigned char)delta[i++];
+            if (cmd & 0x02) offset |= (size_t)(unsigned char)delta[i++] << 8;
+            if (cmd & 0x04) offset |= (size_t)(unsigned char)delta[i++] << 16;
+            if (cmd & 0x08) offset |= (size_t)(unsigned char)delta[i++] << 24;
+            if (cmd & 0x10) sz |= (unsigned char)delta[i++];
+            if (cmd & 0x20) sz |= (size_t)(unsigned char)delta[i++] << 8;
+            if (cmd & 0x40) sz |= (size_t)(unsigned char)delta[i++] << 16;
+            if (sz == 0) sz = 0x10000;
+            result.append(base, offset, sz);
+        } else if (cmd) {
+            // Insert literal
+            result.append(delta, i, cmd);
+            i += cmd;
+        }
+    }
+    return result;
+}
+
 static void zlib_decompress(const unsigned char* in, size_t inSize, std::string& out) {
     z_stream zs{};
     inflateInit(&zs);
@@ -949,98 +990,123 @@ static void zlib_decompress(const unsigned char* in, size_t inSize, std::string&
 PackResult process_pack_and_write_objects(const std::string& gitDir,
                                           const std::string& pack)
 {
-    const unsigned char* p = (unsigned char*)pack.data();
+    const unsigned char* base_ptr = (const unsigned char*)pack.data();
+    const unsigned char* p = base_ptr;
+    const unsigned char* end = base_ptr + pack.size();
 
     if (memcmp(p, "PACK", 4) != 0)
         throw std::runtime_error("Not a PACK file");
-
     p += 4;
     uint32_t version = ntohl(*(uint32_t*)p); p += 4;
     uint32_t nobj    = ntohl(*(uint32_t*)p); p += 4;
 
-    std::string last_commit_hash;
-    std::string last_tree_hash;
+    // Cache resolved objects for delta base lookup
+    std::unordered_map<std::string, std::pair<std::string,std::string>> obj_by_hash;   // hash -> {type, data}
+    std::unordered_map<size_t,      std::pair<std::string,std::string>> obj_by_offset; // pack_offset -> {type, data}
+
+    std::string last_commit_hash, last_tree_hash;
 
     for (uint32_t i = 0; i < nobj; i++) {
+        size_t obj_offset = p - base_ptr;
 
         // ---- Parse type + size varint ----
         unsigned char c = *p++;
-        int type = (c >> 4) & 7;
-        size_t size = c & 0x0F;
+        int type  = (c >> 4) & 7;
+        size_t sz = c & 0x0F;
         int shift = 4;
-
         while (c & 0x80) {
             c = *p++;
-            size |= (size_t)(c & 0x7F) << shift;
+            sz |= (size_t)(c & 0x7F) << shift;
             shift += 7;
         }
 
-        // ---- Collect compressed data ----
-        // We don't know compressed size, so decompress streaming until a valid end.
-        // But for simplicity: take everything until next object's header by scanning for header pattern.
-        // Instead of complicated logic, do naive trial: decompress from here until zlib ends.
-        const unsigned char* comp_start = p;
+        // ---- Extra header for delta types ----
+        std::string ref_delta_base_hash;
+        size_t      ofs_delta_base_offset = 0;
 
-        std::string out;
+        if (type == 6) { // OBJ_OFS_DELTA
+            // Read negative-offset varint (MSB-first, each byte adds bits)
+            unsigned char b = *p++;
+            size_t ofs = b & 0x7f;
+            while (b & 0x80) {
+                b = *p++;
+                ofs = ((ofs + 1) << 7) | (b & 0x7f);
+            }
+            ofs_delta_base_offset = obj_offset - ofs;
+        } else if (type == 7) { // OBJ_REF_DELTA
+            char hex[41];
+            for (int b = 0; b < 20; b++) sprintf(hex + b*2, "%02x", *p++);
+            hex[40] = 0;
+            ref_delta_base_hash = hex;
+        }
+
+        // ---- Decompress object / delta data ----
+        std::string raw_delta;
         {
             z_stream zs{};
             inflateInit(&zs);
-
-            zs.next_in = (Bytef*)p;
-            zs.avail_in = pack.size() - (p - (unsigned char*)pack.data());
-
-            char buffer[4096];
-
+            zs.next_in  = (Bytef*)p;
+            zs.avail_in = (uInt)(end - p);
+            char buf[4096];
             while (true) {
-                zs.next_out  = (Bytef*)buffer;
-                zs.avail_out = sizeof(buffer);
-
+                zs.next_out  = (Bytef*)buf;
+                zs.avail_out = sizeof(buf);
                 int ret = inflate(&zs, Z_NO_FLUSH);
-
-                size_t have = sizeof(buffer) - zs.avail_out;
-                if (have) out.append(buffer, have);
-
+                size_t have = sizeof(buf) - zs.avail_out;
+                if (have) raw_delta.append(buf, have);
                 if (ret == Z_STREAM_END) break;
-                if (ret != Z_OK) break;
+                if (ret != Z_OK)         break;
             }
+            p += zs.total_in;
             inflateEnd(&zs);
-
-            size_t consumed = zs.total_in;
-            p += consumed;
         }
 
-        // ---- Build full object buffer ----
-        std::string type_str =
-            (type == 1 ? "commit" :
-             type == 2 ? "tree"   :
-             type == 3 ? "blob"   :
-             type == 4 ? "tag"    :
-             "unknown");
+        // ---- Resolve to final {type_str, data} ----
+        std::string type_str, raw_data;
 
-        std::string header = type_str + " " + std::to_string(out.size());
-        header.push_back('\0');
-        std::string full   = header + out;
+        if (type >= 1 && type <= 4) {
+            static const char* names[] = {"","commit","tree","blob","tag"};
+            type_str = names[type];
+            raw_data = raw_delta;
+        } else if (type == 6) {
+            auto it = obj_by_offset.find(ofs_delta_base_offset);
+            if (it == obj_by_offset.end())
+                throw std::runtime_error("OFS_DELTA base not found at offset " +
+                                         std::to_string(ofs_delta_base_offset));
+            type_str = it->second.first;
+            raw_data = apply_delta(it->second.second, raw_delta);
+        } else if (type == 7) {
+            auto it = obj_by_hash.find(ref_delta_base_hash);
+            if (it == obj_by_hash.end())
+                throw std::runtime_error("REF_DELTA base not found: " + ref_delta_base_hash);
+            type_str = it->second.first;
+            raw_data = apply_delta(it->second.second, raw_delta);
+        } else {
+            continue; // unknown type, skip
+        }
 
-        // ---- Compute object SHA ----
+        // ---- Build full git object and hash it ----
+        std::string hdr = type_str + " " + std::to_string(raw_data.size());
+        hdr.push_back('\0');
+        std::string full = hdr + raw_data;
+
         unsigned char sha[20];
         SHA1((unsigned char*)full.data(), full.size(), sha);
         std::string hex = sha1_hex(sha);
 
+        // ---- Cache for delta resolution ----
+        obj_by_hash[hex]          = {type_str, raw_data};
+        obj_by_offset[obj_offset] = {type_str, raw_data};
+
         // ---- Write loose object ----
         write_loose(gitDir, hex, full);
 
-        // ---- Track latest commit and its tree ----
+        // ---- Track latest commit / tree ----
         if (type_str == "commit") {
             last_commit_hash = hex;
-
-            // Parse tree line
-            // commit body starts with:
-            //   tree <sha1hex>\n
-            size_t pos = out.find("tree ");
-            if (pos != std::string::npos) {
-                std::string tree = out.substr(pos + 5, 40);
-                last_tree_hash = tree;
-            }
+            size_t pos = raw_data.find("tree ");
+            if (pos != std::string::npos)
+                last_tree_hash = raw_data.substr(pos + 5, 40);
         }
     }
 
