@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
+#include <curl/curl.h>
 #include <exception>
 #include <iostream>
 #include <filesystem>
@@ -10,6 +12,8 @@
 #include <openssl/evp.h>
 #include <vector>
 #include <zlib.h>
+#include <arpa/inet.h>      // for ntohl, htonl
+#include <openssl/sha.h>  
 
 std::string to_hex(const unsigned char* data, size_t len) {
     std::ostringstream ss;
@@ -584,6 +588,520 @@ std::string git_commit_tree(const std::string& tree_hash, const std::string& par
     return hash;
 }
 
+struct GitRef {
+    std::string hash;
+    std::string name;
+};
+
+// Full response
+struct RemoteRefs {
+    std::vector<GitRef> refs;
+    std::vector<std::string> capabilities;
+};
+
+static size_t curl_write_cb(void* contents, size_t size, size_t nmemb, void* userp) {
+    size_t total = size * nmemb;
+    std::cout<<"Total size: "<<total<<"\n";
+    std::string* buf = static_cast<std::string*>(userp);
+    buf->append(static_cast<char*>(contents), total);
+    std::cout<<"Buff: "<<buf<<std::endl;
+    return total;
+}
+
+// Parses pkt-line length (first 4 bytes as hex)
+static size_t pkt_len(const std::string& s, size_t offset) {
+    if (offset + 4 > s.size()) return 0;
+    return std::stoul(s.substr(offset, 4), nullptr, 16);
+}
+
+RemoteRefs get_remote_refs(const std::string& base_url) {
+    RemoteRefs result{};
+
+    // --- Build URL ---
+    std::string full_url = base_url;
+    if (full_url.back() != '/')
+        full_url += '/';
+    full_url += "info/refs?service=git-upload-pack";
+    std::cout<< "URL: "<<full_url<<"\n";
+    // --- GET request ---
+    CURL* curl = curl_easy_init();
+    if (!curl) throw std::runtime_error("curl_easy_init failed");
+
+    std::string response;
+    // curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
+    curl_easy_setopt(curl, CURLOPT_URL, full_url.c_str());
+    // curl_easy_setopt(curl, CURLOPT_USERAGENT, "mygit/0.1");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+
+    CURLcode res = curl_easy_perform(curl);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK)
+        throw std::runtime_error("Failed GET: " + std::string(curl_easy_strerror(res)));
+
+    // --- Parse pkt-line-encoded response ---
+    size_t offset = 0;
+
+    // First line should be "# service=git-upload-pack"
+    size_t len = pkt_len(response, offset);
+    if (len == 0) throw std::runtime_error("Invalid pkt-line");
+    offset += 4;
+
+    std::string first = response.substr(offset, len - 4);
+    offset += (len - 4);
+    if (first.find("# service=git-upload-pack") != 0)
+        throw std::runtime_error("Not a git-upload-pack service");
+
+    // Next must be 0000 delimiter
+    if (response.substr(offset, 4) != "0000")
+        throw std::runtime_error("Expected flush packet");
+    offset += 4;
+
+    // Now parse each ref line until EOF
+    while (offset < response.size()) {
+        size_t l = pkt_len(response, offset);
+        if (l == 0 || l < 5) break;
+
+        offset += 4;
+        std::string line = response.substr(offset, l - 4);
+        offset += (l - 4);
+
+        // line looks like: "<hash> <refname>\0cap1 cap2 cap3"
+        // first line has capabilities after NUL
+
+        size_t sp = line.find(' ');
+        if (sp == std::string::npos) continue;
+
+        std::string hash = line.substr(0, sp);
+        std::string rest = line.substr(sp + 1);
+
+        size_t nul = rest.find('\0');
+
+        if (nul != std::string::npos) {
+            // capabilities only appear on first ref
+            std::string refname = rest.substr(0, nul);
+            std::string caps_str = rest.substr(nul + 1);
+
+            std::stringstream ss(caps_str);
+            std::string cap;
+            while (ss >> cap)
+                result.capabilities.push_back(cap);
+
+            result.refs.push_back({hash, refname});
+        } else {
+            result.refs.push_back({hash, rest});
+        }
+    }
+
+    return result;
+}
+
+std::string pkt(const std::string& s) {
+    char len[5];
+    std::snprintf(len, sizeof(len), "%04x", (unsigned)(4 + s.size()));
+    return std::string(len) + s;
+}
+
+std::string flush_pkt() { return "0000"; }
+
+std::string build_v0_fetch_request(const std::string& want_hash) {
+    std::string r;
+
+    // section: want
+    r += pkt("want " + want_hash + "\x0A");
+    r += flush_pkt();
+    r += pkt("done\x0A");
+    std::cout<<r<<std::endl;
+    return r;
+}
+
+size_t write_packfile_data(void* contents, size_t size, size_t nmemb, void* userp) {
+    size_t totalSize = size * nmemb;
+    std::cout<<"Total size: "<<totalSize<<"\n";
+    std::vector<char>* data = static_cast<std::vector<char>*>(userp);
+    char* ptr = static_cast<char*>(contents);
+    
+    // Safety check
+    if (data == nullptr || contents == nullptr) {
+        std::cerr << "Null pointer in write callback" << std::endl;
+        return 0;
+    }
+    
+    try {
+        data->insert(data->end(), ptr, ptr + totalSize);
+    } catch (const std::exception& e) {
+        std::cerr << "Exception in write callback: " << e.what() << std::endl;
+        return 0;
+    }
+    
+    return totalSize;
+}
+
+std::string send_upload_pack_request(const std::string& url,
+                                     const std::string& request_body) {
+    std::cout << "Request body size: " << request_body.size() << " bytes" << std::endl;
+    CURL* curl = curl_easy_init();
+    if (!curl) throw std::runtime_error("curl init failed");
+
+    std::string response;
+
+    std::string full = url + "/git-upload-pack";
+    std::cout << "URL: " << full << std::endl;
+
+    curl_easy_setopt(curl, CURLOPT_URL, full.c_str());
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+
+    // curl_easy_setopt(curl, CURLOPT_VERBOSE, 1L);
+
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Content-Type: application/x-git-upload-pack-request");
+
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, request_body.c_str());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, request_body.size());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    CURLcode res = curl_easy_perform(curl);
+
+    long http_code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
+
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+
+    if (res != CURLE_OK)
+        throw std::runtime_error(
+            std::string("curl request failed: ") +
+            curl_easy_strerror(res)
+        );
+
+    std::cout << "HTTP STATUS = " << http_code << std::endl;
+
+    return response;
+}
+
+struct GitObject {
+    std::string type;
+    std::string data;
+};
+
+struct PackResult {
+    std::string commit_hash;
+    std::string tree_hash;
+};
+
+static std::string sha1_hex(const unsigned char sha[20]) {
+    char buf[41];
+    for (int i = 0; i < 20; i++) sprintf(buf + i*2, "%02x", sha[i]);
+    buf[40] = 0;
+    return buf;
+}
+
+static std::string sha1_hex(const std::string& raw20) {
+    return sha1_hex((unsigned char*)raw20.data());
+}
+
+static void write_loose(const std::string& gitDir,
+                        const std::string& hash,
+                        const std::string& full)
+{
+    std::string dir = gitDir + "/objects/" + hash.substr(0,2);
+    std::string file = dir + "/" + hash.substr(2);
+
+    std::filesystem::create_directories(dir);
+
+    // zlib-compress before writing (git loose object format)
+    z_stream strm{};
+    deflateInit(&strm, Z_BEST_COMPRESSION);
+    std::vector<unsigned char> compressed(compressBound(full.size()));
+    strm.next_in  = (Bytef*)full.data();
+    strm.avail_in = full.size();
+    strm.next_out = compressed.data();
+    strm.avail_out = compressed.size();
+    deflate(&strm, Z_FINISH);
+    size_t compressed_size = strm.total_out;
+    deflateEnd(&strm);
+
+    std::ofstream out(file, std::ios::binary);
+    out.write((char*)compressed.data(), compressed_size);
+}
+
+// Read and decompress a loose git object from gitDir, returns {type, data}
+static std::pair<std::string, std::string> read_object_from_gitdir(
+    const std::string& gitDir, const std::string& hash)
+{
+    std::string path = gitDir + "/objects/" + hash.substr(0,2) + "/" + hash.substr(2);
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("object not found: " + hash);
+
+    std::vector<unsigned char> compressed((std::istreambuf_iterator<char>(f)),
+                                           std::istreambuf_iterator<char>());
+
+    z_stream strm{};
+    inflateInit(&strm);
+    strm.next_in  = compressed.data();
+    strm.avail_in = compressed.size();
+
+    std::string decompressed;
+    char buf[4096];
+    int ret;
+    do {
+        strm.next_out = (Bytef*)buf;
+        strm.avail_out = sizeof(buf);
+        ret = inflate(&strm, Z_NO_FLUSH);
+        size_t have = sizeof(buf) - strm.avail_out;
+        decompressed.append(buf, have);
+    } while (ret == Z_OK);
+    inflateEnd(&strm);
+
+    size_t null_pos = decompressed.find('\0');
+    if (null_pos == std::string::npos)
+        throw std::runtime_error("invalid object: " + hash);
+
+    std::string hdr  = decompressed.substr(0, null_pos);
+    std::string data = decompressed.substr(null_pos + 1);
+    size_t sp = hdr.find(' ');
+    std::string type = hdr.substr(0, sp);
+    return {type, data};
+}
+
+// Recursively write tree entries to the working directory
+static void checkout_tree(const std::string& gitDir,
+                          const std::string& tree_hash,
+                          const std::string& dest_dir)
+{
+    std::filesystem::create_directories(dest_dir);
+
+    auto [type, data] = read_object_from_gitdir(gitDir, tree_hash);
+    if (type != "tree")
+        throw std::runtime_error("expected tree, got " + type + " for " + tree_hash);
+
+    size_t i = 0;
+    while (i < data.size()) {
+        // mode (until space)
+        std::string mode;
+        while (i < data.size() && data[i] != ' ') mode.push_back(data[i++]);
+        if (i >= data.size()) break;
+        i++; // skip space
+
+        // name (until null)
+        std::string name;
+        while (i < data.size() && data[i] != '\0') name.push_back(data[i++]);
+        if (i >= data.size()) break;
+        i++; // skip null
+
+        // 20-byte raw SHA1
+        if (i + 20 > data.size()) break;
+        char sha_hex[41];
+        for (int b = 0; b < 20; b++)
+            sprintf(sha_hex + b*2, "%02x", (unsigned char)data[i+b]);
+        sha_hex[40] = 0;
+        i += 20;
+
+        std::string entry_hash(sha_hex);
+        std::string full_path = dest_dir + "/" + name;
+
+        if (mode == "40000" || mode == "040000") {
+            checkout_tree(gitDir, entry_hash, full_path);
+        } else {
+            auto [btype, bdata] = read_object_from_gitdir(gitDir, entry_hash);
+            std::ofstream out(full_path, std::ios::binary);
+            out.write(bdata.data(), bdata.size());
+        }
+    }
+}
+
+static void zlib_decompress(const unsigned char* in, size_t inSize, std::string& out) {
+    z_stream zs{};
+    inflateInit(&zs);
+
+    zs.next_in = (Bytef*)in;
+    zs.avail_in = inSize;
+
+    char buffer[8192];
+
+    int ret;
+    do {
+        zs.next_out = (Bytef*)buffer;
+        zs.avail_out = sizeof(buffer);
+
+        ret = inflate(&zs, Z_NO_FLUSH);
+
+        size_t have = sizeof(buffer) - zs.avail_out;
+        if (have > 0) out.append(buffer, have);
+
+    } while (ret == Z_OK);
+
+    inflateEnd(&zs);
+}
+
+/*
+ * SIMPLE PACK PARSER (no deltas, no refs)
+ * Layout:
+ *   PACK
+ *   00000002  (version)
+ *   0000000N  (# of objects)
+ *   N entries: <type/size varint> <zlib data>
+ */
+PackResult process_pack_and_write_objects(const std::string& gitDir,
+                                          const std::string& pack)
+{
+    const unsigned char* p = (unsigned char*)pack.data();
+
+    if (memcmp(p, "PACK", 4) != 0)
+        throw std::runtime_error("Not a PACK file");
+
+    p += 4;
+    uint32_t version = ntohl(*(uint32_t*)p); p += 4;
+    uint32_t nobj    = ntohl(*(uint32_t*)p); p += 4;
+
+    std::string last_commit_hash;
+    std::string last_tree_hash;
+
+    for (uint32_t i = 0; i < nobj; i++) {
+
+        // ---- Parse type + size varint ----
+        unsigned char c = *p++;
+        int type = (c >> 4) & 7;
+        size_t size = c & 0x0F;
+        int shift = 4;
+
+        while (c & 0x80) {
+            c = *p++;
+            size |= (size_t)(c & 0x7F) << shift;
+            shift += 7;
+        }
+
+        // ---- Collect compressed data ----
+        // We don't know compressed size, so decompress streaming until a valid end.
+        // But for simplicity: take everything until next object's header by scanning for header pattern.
+        // Instead of complicated logic, do naive trial: decompress from here until zlib ends.
+        const unsigned char* comp_start = p;
+
+        std::string out;
+        {
+            z_stream zs{};
+            inflateInit(&zs);
+
+            zs.next_in = (Bytef*)p;
+            zs.avail_in = pack.size() - (p - (unsigned char*)pack.data());
+
+            char buffer[4096];
+
+            while (true) {
+                zs.next_out  = (Bytef*)buffer;
+                zs.avail_out = sizeof(buffer);
+
+                int ret = inflate(&zs, Z_NO_FLUSH);
+
+                size_t have = sizeof(buffer) - zs.avail_out;
+                if (have) out.append(buffer, have);
+
+                if (ret == Z_STREAM_END) break;
+                if (ret != Z_OK) break;
+            }
+            inflateEnd(&zs);
+
+            size_t consumed = zs.total_in;
+            p += consumed;
+        }
+
+        // ---- Build full object buffer ----
+        std::string type_str =
+            (type == 1 ? "commit" :
+             type == 2 ? "tree"   :
+             type == 3 ? "blob"   :
+             type == 4 ? "tag"    :
+             "unknown");
+
+        std::string header = type_str + " " + std::to_string(out.size());
+        header.push_back('\0');
+        std::string full   = header + out;
+
+        // ---- Compute object SHA ----
+        unsigned char sha[20];
+        SHA1((unsigned char*)full.data(), full.size(), sha);
+        std::string hex = sha1_hex(sha);
+
+        // ---- Write loose object ----
+        write_loose(gitDir, hex, full);
+
+        // ---- Track latest commit and its tree ----
+        if (type_str == "commit") {
+            last_commit_hash = hex;
+
+            // Parse tree line
+            // commit body starts with:
+            //   tree <sha1hex>\n
+            size_t pos = out.find("tree ");
+            if (pos != std::string::npos) {
+                std::string tree = out.substr(pos + 5, 40);
+                last_tree_hash = tree;
+            }
+        }
+    }
+
+    return { last_commit_hash, last_tree_hash };
+}
+
+enum PackState {READ_ACK, READ_PACK} ;
+
+std::string extract_packfile_from_response(const std::string& sideband) {
+    size_t offset = 0;
+    std::string pack;
+    std::cout<<"Extracting packfile from sideband response...\n"<<sideband<<std::endl;
+    std::cout << "Response size: " << sideband.size() << std::endl;
+    PackState state = READ_ACK;
+    while (offset + 4 <= sideband.size()) {
+        // Read pkt-line length (4 hex chars)
+        if (state == READ_ACK) {
+            std::cout<<"Converting to len: "<<sideband.substr(offset, 4)<<std::endl;
+            unsigned len = std::stoul(sideband.substr(offset, 4), 0, 16);
+            offset += 4;
+            std::cout<<len<<" "<<offset<<" "<<sideband.size()<<std::endl;
+            if (len == 0) break; // flush packet
+
+            if (len < 5) { // minimum pkt-line for side-band: 1 band + 0 data
+                std::cerr << "Invalid pkt-line length: " << len << std::endl;
+                break;
+            }
+
+            if (offset + len - 4 > sideband.size()) {
+                std::cerr << "Pkt-line exceeds buffer size, stopping." << std::endl;
+                break;
+            }
+
+            char band = sideband[offset]; // first byte of pkt-line
+            std::cout<<"Band: "<<(int)band<<" Data: "<<sideband.substr(offset, len - 5)<<std::endl;
+            std::string data = sideband.substr(offset, len - 5);
+            if (data == "NAK") {
+                state = READ_PACK;
+            }
+            if (band == 0x01) {
+                // Append packfile data
+                pack.append(sideband, offset + 1, len - 5);
+            } else if (band == 0x02) {
+                // progress messages, can log if needed
+                std::cout << "Progress: " << sideband.substr(offset + 1, len - 5) << std::endl;
+            } else if (band == 0x03) {
+                std::cerr << "Error: " << sideband.substr(offset + 1, len - 5) << std::endl;
+            }
+            offset += (len - 4); // move to next pkt-line
+        }
+        if (state == READ_PACK) {
+            // After NAK, the server sends raw packfile data without pkt-line framing
+            pack.append(sideband, offset, sideband.size() - offset);
+            break; // all remaining data is packfile
+        }
+
+    }
+    std::cout<<"Pack: "<<pack;
+    return pack;
+}
+
 int main(int argc, char *argv[])
 {
     // Flush after every std::cout / std::cerr
@@ -672,6 +1190,57 @@ int main(int argc, char *argv[])
 
         std::string hash = git_commit_tree(tree_hash, parent_hash, msg);
         std::cout<<hash<<std::endl;
+    } else if (command == "clone") {
+        std::string base_url = argv[2];
+        std::string folder;
+        if (argc==4) {
+            folder = argv[3];
+        }
+
+        // --- 1. Discover remote refs ---
+        auto refs = get_remote_refs(base_url);
+
+        // Find HEAD or first ref
+        std::string want_hash, head_ref;
+        for (auto& r : refs.refs) {
+            if (r.name == "HEAD" || head_ref.empty()) {
+                want_hash = r.hash;
+                head_ref  = r.name;
+            }
+        }
+        std::cout << "Fetching " << want_hash << " (" << head_ref << ")\n";
+
+        // --- 2. Initialize .git in target folder ---
+        std::string gitDir = folder + "/.git";
+        std::filesystem::create_directories(gitDir + "/objects");
+        std::filesystem::create_directories(gitDir + "/refs/heads");
+        {
+            std::ofstream head(gitDir + "/HEAD");
+            head << "ref: refs/heads/main\n";
+        }
+
+        // --- 3. Fetch pack ---
+        std::string pack_req = build_v0_fetch_request(want_hash);
+        std::string response  = send_upload_pack_request(base_url, pack_req);
+        std::string packData  = extract_packfile_from_response(response);
+
+        // --- 4. Write objects ---
+        PackResult r = process_pack_and_write_objects(gitDir, packData);
+        std::cout << "Latest commit: " << r.commit_hash << "\n";
+        std::cout << "Root tree:     " << r.tree_hash   << "\n";
+
+        // --- 5. Checkout working tree ---
+        if (!r.tree_hash.empty()) {
+            checkout_tree(gitDir, r.tree_hash, folder);
+            std::cout << "Checked out working tree to " << folder << "\n";
+        }
+
+        // --- 6. Write HEAD ref ---
+        if (!r.commit_hash.empty()) {
+            std::filesystem::create_directories(gitDir + "/refs/heads");
+            std::ofstream mref(gitDir + "/refs/heads/main");
+            mref << r.commit_hash << "\n";
+        }
     }
     else {
         std::cerr << "Unknown command " << command << '\n';
